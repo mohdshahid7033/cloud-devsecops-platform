@@ -192,6 +192,24 @@ release_lock() {
 # ------------------------------------------------------------------------------
 # Persistent Deployment State Management Helpers
 # ------------------------------------------------------------------------------
+RESOLVED_PYTHON_BIN=""
+
+resolve_python_bin() {
+    if [ -n "$RESOLVED_PYTHON_BIN" ]; then
+        return 0
+    fi
+    local cand
+    for cand in python3 python; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            if "$cand" -c "import json, sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)" >/dev/null 2>&1; then
+                RESOLVED_PYTHON_BIN="$cand"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
 save_deployment_state() {
     local status="$1"
     local cutover="$2"
@@ -218,13 +236,8 @@ save_deployment_state() {
     fi
 
     # 1. Primary safe JSON encoding: python (native RFC 8259 compliant encoding)
-    local py_bin="python"
-    if command -v python3 >/dev/null 2>&1; then
-        py_bin="python3"
-    fi
-
-    if command -v "$py_bin" >/dev/null 2>&1; then
-        if "$py_bin" -c '
+    if resolve_python_bin; then
+        if "$RESOLVED_PYTHON_BIN" -c '
 import sys, json
 
 try:
@@ -270,7 +283,7 @@ except Exception:
 
     # 2. Secondary fallback safe JSON encoding: jq
     if [ "$write_ok" -ne 1 ] && command -v "$JQ_CMD" >/dev/null 2>&1; then
-        if $JQ_CMD -n \
+        if "$JQ_CMD" -n \
             --arg s_ver "1.0" \
             --arg run_id "${GITHUB_RUN_ID:-}" \
             --arg dep_id "${DEPLOYMENT_ID:-unknown}" \
@@ -349,25 +362,25 @@ mark_verified() {
     local parse_success=0
 
     if command -v "$JQ_CMD" >/dev/null 2>&1; then
-        s_ver=$($JQ_CMD -r '.schema_version // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        run_id=$($JQ_CMD -r '.github_run_id // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        dep_id=$($JQ_CMD -r '.deployment_id // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        c_sha=$($JQ_CMD -r '.commit_sha // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        img_dig=$($JQ_CMD -r '.image_digest // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        prev_s=$($JQ_CMD -r '.previous_slot // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        prev_cont=$($JQ_CMD -r '.previous_container // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        cand_s=$($JQ_CMD -r '.candidate_slot // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        cand_cont=$($JQ_CMD -r '.candidate_container // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        cutover_perf=$($JQ_CMD -r 'if has("cutover_performed") then (.cutover_performed | tostring) else "" end' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        dep_status=$($JQ_CMD -r '.deployment_status // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        s_ver=$("$JQ_CMD" -r '.schema_version // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        run_id=$("$JQ_CMD" -r '.github_run_id // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        dep_id=$("$JQ_CMD" -r '.deployment_id // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        c_sha=$("$JQ_CMD" -r '.commit_sha // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        img_dig=$("$JQ_CMD" -r '.image_digest // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        prev_s=$("$JQ_CMD" -r '.previous_slot // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        prev_cont=$("$JQ_CMD" -r '.previous_container // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        cand_s=$("$JQ_CMD" -r '.candidate_slot // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        cand_cont=$("$JQ_CMD" -r '.candidate_container // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        cutover_perf=$("$JQ_CMD" -r 'if has("cutover_performed") then (.cutover_performed | tostring) else "" end' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        dep_status=$("$JQ_CMD" -r '.deployment_status // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
         if [ -n "$s_ver" ]; then
             parse_success=1
         fi
     fi
 
-    if [ "$parse_success" -ne 1 ]; then
+    if [ "$parse_success" -ne 1 ] && resolve_python_bin; then
         local parsed_state
-        parsed_state=$(python -c '
+        parsed_state=$("$RESOLVED_PYTHON_BIN" -c '
 import sys, json
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as f:
@@ -392,17 +405,17 @@ except Exception:
 ' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
 
         if [ -n "$parsed_state" ]; then
-            s_ver=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("schema_version", ""))' 2>/dev/null || true)
-            run_id=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("github_run_id", ""))' 2>/dev/null || true)
-            dep_id=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("deployment_id", ""))' 2>/dev/null || true)
-            c_sha=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("commit_sha", ""))' 2>/dev/null || true)
-            img_dig=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("image_digest", ""))' 2>/dev/null || true)
-            prev_s=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("previous_slot", ""))' 2>/dev/null || true)
-            prev_cont=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("previous_container", ""))' 2>/dev/null || true)
-            cand_s=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("candidate_slot", ""))' 2>/dev/null || true)
-            cand_cont=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("candidate_container", ""))' 2>/dev/null || true)
-            cutover_perf=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("cutover_performed", ""))' 2>/dev/null || true)
-            dep_status=$(echo "$parsed_state" | python -c 'import sys, json; print(json.load(sys.stdin).get("deployment_status", ""))' 2>/dev/null || true)
+            s_ver=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("schema_version", ""))' 2>/dev/null || true)
+            run_id=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("github_run_id", ""))' 2>/dev/null || true)
+            dep_id=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("deployment_id", ""))' 2>/dev/null || true)
+            c_sha=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("commit_sha", ""))' 2>/dev/null || true)
+            img_dig=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("image_digest", ""))' 2>/dev/null || true)
+            prev_s=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("previous_slot", ""))' 2>/dev/null || true)
+            prev_cont=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("previous_container", ""))' 2>/dev/null || true)
+            cand_s=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("candidate_slot", ""))' 2>/dev/null || true)
+            cand_cont=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("candidate_container", ""))' 2>/dev/null || true)
+            cutover_perf=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("cutover_performed", ""))' 2>/dev/null || true)
+            dep_status=$(echo "$parsed_state" | "$RESOLVED_PYTHON_BIN" -c 'import sys, json; print(json.load(sys.stdin).get("deployment_status", ""))' 2>/dev/null || true)
             parse_success=1
         fi
     fi
@@ -495,13 +508,13 @@ execute_standalone_rollback() {
 
     if [ -f "$DEPLOYMENT_STATE_FILE" ]; then
         if command -v "$JQ_CMD" >/dev/null 2>&1; then
-            recorded_candidate=$($JQ_CMD -r '.candidate_container // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-            recorded_previous=$($JQ_CMD -r '.previous_container // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-            cutover_performed=$($JQ_CMD -r '.cutover_performed // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-            recorded_status=$($JQ_CMD -r '.deployment_status // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
-        else
+            recorded_candidate=$("$JQ_CMD" -r '.candidate_container // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+            recorded_previous=$("$JQ_CMD" -r '.previous_container // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+            cutover_performed=$("$JQ_CMD" -r '.cutover_performed // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+            recorded_status=$("$JQ_CMD" -r '.deployment_status // empty' "$DEPLOYMENT_STATE_FILE" 2>/dev/null || true)
+        elif resolve_python_bin; then
             local parsed_state
-            parsed_state=$(python -c '
+            parsed_state=$("$RESOLVED_PYTHON_BIN" -c '
 import sys, json
 try:
     with open(sys.argv[1]) as f:
@@ -1024,12 +1037,12 @@ while [ "$(date +%s)" -lt "$DEADLINE" ]; do
         DB_CONN=""
         DB_MODE=""
         if command -v "$JQ_CMD" >/dev/null 2>&1; then
-            STATUS=$(echo "$PROBE_OUTPUT" | $JQ_CMD -r '.status // empty' 2>/dev/null || true)
-            DB_CONN=$(echo "$PROBE_OUTPUT" | $JQ_CMD -r '.database.connected // empty' 2>/dev/null || true)
-            DB_MODE=$(echo "$PROBE_OUTPUT" | $JQ_CMD -r '.database.mode // empty' 2>/dev/null || true)
-        else
+            STATUS=$(echo "$PROBE_OUTPUT" | "$JQ_CMD" -r '.status // empty' 2>/dev/null || true)
+            DB_CONN=$(echo "$PROBE_OUTPUT" | "$JQ_CMD" -r '.database.connected // empty' 2>/dev/null || true)
+            DB_MODE=$(echo "$PROBE_OUTPUT" | "$JQ_CMD" -r '.database.mode // empty' 2>/dev/null || true)
+        elif resolve_python_bin; then
             # Python fallback for JSON parsing if jq is absent
-            PARSED=$(python -c '
+            PARSED=$("$RESOLVED_PYTHON_BIN" -c '
 import sys, json
 try:
     d = json.loads(sys.argv[1])
@@ -1225,11 +1238,11 @@ while [ "$(date +%s)" -lt "$POST_DEADLINE" ]; do
         DB_CONN=""
         DB_MODE=""
         if command -v "$JQ_CMD" >/dev/null 2>&1; then
-            STATUS=$(echo "$POST_OUTPUT" | $JQ_CMD -r '.status // empty' 2>/dev/null || true)
-            DB_CONN=$(echo "$POST_OUTPUT" | $JQ_CMD -r '.database.connected // empty' 2>/dev/null || true)
-            DB_MODE=$(echo "$POST_OUTPUT" | $JQ_CMD -r '.database.mode // empty' 2>/dev/null || true)
-        else
-            PARSED=$(python -c '
+            STATUS=$(echo "$POST_OUTPUT" | "$JQ_CMD" -r '.status // empty' 2>/dev/null || true)
+            DB_CONN=$(echo "$POST_OUTPUT" | "$JQ_CMD" -r '.database.connected // empty' 2>/dev/null || true)
+            DB_MODE=$(echo "$POST_OUTPUT" | "$JQ_CMD" -r '.database.mode // empty' 2>/dev/null || true)
+        elif resolve_python_bin; then
+            PARSED=$("$RESOLVED_PYTHON_BIN" -c '
 import sys, json
 try:
     d = json.loads(sys.argv[1])

@@ -4577,3 +4577,179 @@ def test_ci_workflow_expression_length_and_env_mapping():
     finalize_script = finalize_step.get("run", "")
     assert '"$RC_TYPE" != "number"' in finalize_script
     assert 'case "$RC_VALUE" in' in finalize_script
+
+
+def test_save_deployment_state_skips_broken_python3_alias_and_fails_closed(tmp_path):
+    """
+    Regression test for WindowsApps python3 stub / non-executable python3 handling:
+    1. When 'python3' exists in PATH but exits non-zero (e.g. Windows Store alias RC 49),
+       save_deployment_state() skips it, selects working 'python', and writes valid JSON.
+    2. When both 'python3' and 'python' fail and 'jq' is unavailable, save_deployment_state()
+       fails closed without corrupting the existing state file or leaving temp files behind.
+    3. When Python is unavailable, verifies fallback invocation of a mock 'jq' (even when
+       JQ_CMD path contains spaces). Note: mock jq validates --arg/--argjson arguments,
+       presence of '-n' and filter keys, and fallback control flow; it does NOT evaluate
+       real jq filter syntax.
+    4. When a real 'jq' binary exists on PATH (e.g. Linux CI runners), runs real jq
+       end-to-end against the script's actual jq filter without making jq mandatory locally.
+    """
+    import sys
+
+    git_bash = Path("C:/Program Files/Git/bin/bash.exe")
+    if git_bash.exists():
+        bash_bin = str(git_bash)
+    else:
+        bash_bin = shutil.which("bash")
+
+    if not bash_bin or not os.path.exists(bash_bin):
+        pytest.skip("Bash executable not available")
+
+    try:
+        probe = subprocess.run([bash_bin, "-c", "exit 0"], capture_output=True, timeout=5)
+        if probe.returncode != 0:
+            pytest.skip("Bash executable cannot execute in current environment")
+    except Exception:
+        pytest.skip("Bash probe failed")
+
+    repo_root = Path(__file__).resolve().parent.parent
+    script_path = repo_root / "scripts" / "deploy_blue_green.sh"
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_file = state_dir / "deployment_state.json"
+
+    fake_bin = tmp_path / "fake_bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+
+    # Simulate broken WindowsApps python3 alias (exists in PATH, prints Store message, exits 49)
+    broken_py3 = fake_bin / "python3"
+    broken_py3.write_text(
+        '#!/usr/bin/env bash\n'
+        'echo "Python was not found; run without arguments to install from the Microsoft Store." >&2\n'
+        'exit 49\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.chmod(broken_py3, 0o755)
+
+    # Provide a working python shim delegating to the active test interpreter
+    py_exe = Path(sys.executable).as_posix()
+    working_py = fake_bin / "python"
+    working_py.write_text(
+        f'#!/usr/bin/env bash\nexec "{py_exe}" "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.chmod(working_py, 0o755)
+
+    # 1. Broken python3 falls back to working python cleanly
+    env = os.environ.copy()
+    for inherited_var in ("STATE_STATUS", "STATE_CUTOVER", "DEPLOY_IMAGE"):
+        env.pop(inherited_var, None)
+    env["PATH"] = f"{fake_bin.as_posix()}:/usr/bin:/bin"
+    env["JQ_CMD"] = "nonexistent_jq_binary"
+    env["DEPLOYMENT_STATE_FILE"] = state_file.as_posix()
+    env["GITHUB_RUN_ID"] = "45143278090"
+    env["DEPLOYMENT_ID"] = 'DEP-"quote"\\slash\nline'
+    env["GITHUB_SHA"] = "22ed4421f055f413900c4fb0b790a8cfdd128092"
+    env["IMAGE_DIGEST"] = "sha256:" + ("a" * 64)
+    env["ACTIVE_SLOT"] = "green"
+    env["ACTIVE_CONTAINER"] = "devsecops-app-green"
+    env["CANDIDATE_SLOT"] = "blue"
+    env["CANDIDATE_CONTAINER"] = "devsecops-app-blue"
+
+    res_fallback = subprocess.run(
+        [bash_bin, script_path.as_posix(), "--save-state", "standby_ready", "true"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res_fallback.returncode == 0, f"stdout={res_fallback.stdout}, stderr={res_fallback.stderr}"
+    assert state_file.exists()
+    loaded = json.loads(state_file.read_text(encoding="utf-8"))
+    assert loaded["github_run_id"] == "45143278090"
+    assert loaded["deployment_id"] == 'DEP-"quote"\\slash\nline'
+    assert loaded["deployment_status"] == "standby_ready"
+    assert loaded["cutover_performed"] is True
+
+    # 2. If both python3 and python fail and jq is absent, abort fail-closed and preserve existing state
+    original_bytes = state_file.read_bytes()
+    working_py.write_text("#!/usr/bin/env bash\nexit 49\n", encoding="utf-8", newline="\n")
+    os.chmod(working_py, 0o755)
+
+    res_fail = subprocess.run(
+        [bash_bin, script_path.as_posix(), "--save-state", "verified", "true"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert res_fail.returncode != 0
+    assert "Failed to safely serialize deployment state to JSON" in res_fail.stderr
+    assert state_file.read_bytes() == original_bytes
+    assert not list(state_dir.glob("*.tmp.*"))
+
+    # 3. Verify mock jq fallback (including JQ_CMD path with spaces) when both python3 and python fail.
+    # Limitation: this mock verifies --arg/--argjson arguments and JSON output shape, not real jq filter evaluation.
+    jq_dir = tmp_path / "jq dir with space"
+    jq_dir.mkdir(parents=True, exist_ok=True)
+    mock_jq = jq_dir / "mock_jq"
+    mock_jq.write_text(
+        f'#!/usr/bin/env bash\n'
+        f'"{py_exe}" -c \'\n'
+        f'import json, sys\n'
+        f'args = sys.argv[1:]\n'
+        f'assert "-n" in args, "Expected jq -n"\n'
+        f'data = {{}}\n'
+        f'key_map = {{"s_ver":"schema_version","run_id":"github_run_id","dep_id":"deployment_id","c_sha":"commit_sha","img_dig":"image_digest","prev_s":"previous_slot","prev_c":"previous_container","cand_s":"candidate_slot","cand_c":"candidate_container","cutover":"cutover_performed","status":"deployment_status","ts":"timestamp"}}\n'
+        f'i = 0\n'
+        f'filter_expr = None\n'
+        f'while i < len(args):\n'
+        f'    if args[i] == "-n":\n'
+        f'        i += 1\n'
+        f'    elif args[i] == "--arg" and i + 2 < len(args):\n'
+        f'        data[key_map[args[i+1]]] = args[i+2]; i += 3\n'
+        f'    elif args[i] == "--argjson" and i + 2 < len(args):\n'
+        f'        data[key_map[args[i+1]]] = json.loads(args[i+2]); i += 3\n'
+        f'    else:\n'
+        f'        filter_expr = args[i]; i += 1\n'
+        f'assert filter_expr, "Expected jq filter expression"\n'
+        f'for expected_key in key_map.values():\n'
+        f'    assert expected_key in filter_expr, f"Missing key {{expected_key}} in jq filter"\n'
+        f'print(json.dumps(data, indent=2))\n'
+        f'\' "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.chmod(mock_jq, 0o755)
+    env_jq = env.copy()
+    env_jq["JQ_CMD"] = mock_jq.as_posix()
+
+    res_jq = subprocess.run(
+        [bash_bin, script_path.as_posix(), "--save-state", "verified", "true"],
+        env=env_jq,
+        capture_output=True,
+        text=True,
+    )
+    assert res_jq.returncode == 0, f"stdout={res_jq.stdout}, stderr={res_jq.stderr}"
+    updated = json.loads(state_file.read_text(encoding="utf-8"))
+    assert updated["deployment_status"] == "verified"
+    assert updated["deployment_id"] == 'DEP-"quote"\\slash\nline'
+
+    # 4. Optional real jq integration check when jq is available in the host environment (e.g. Linux CI)
+    real_jq = shutil.which("jq")
+    if real_jq:
+        env_real_jq = env.copy()
+        env_real_jq["JQ_CMD"] = real_jq
+        res_real_jq = subprocess.run(
+            [bash_bin, script_path.as_posix(), "--save-state", "standby_ready", "false"],
+            env=env_real_jq,
+            capture_output=True,
+            text=True,
+        )
+        assert res_real_jq.returncode == 0, f"real jq stdout={res_real_jq.stdout}, stderr={res_real_jq.stderr}"
+        real_loaded = json.loads(state_file.read_text(encoding="utf-8"))
+        assert real_loaded["schema_version"] == "1.0"
+        assert real_loaded["github_run_id"] == "45143278090"
+        assert real_loaded["deployment_id"] == 'DEP-"quote"\\slash\nline'
+        assert real_loaded["deployment_status"] == "standby_ready"
+        assert real_loaded["cutover_performed"] is False

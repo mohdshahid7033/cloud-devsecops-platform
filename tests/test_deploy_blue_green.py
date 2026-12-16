@@ -1977,19 +1977,30 @@ def test_failed_reload_recovery_inplace(tmp_path):
 # ------------------------------------------------------------------------------
 # SCENARIO 46: Persistent deployment state creation and transitions
 # ------------------------------------------------------------------------------
-def test_deployment_state_creation_and_transitions(mock_env):
+def test_deployment_state_creation_and_transitions(mock_env, monkeypatch):
     """
     Verifies that deploy_blue_green.sh writes an accurate persistent deployment state,
-    records deployment ID, previous slot, candidate slot, and transitions to 'standby_ready',
-    and transitions to 'verified' upon invocation of --mark-verified.
+    records workflow run ID, deployment ID, previous slot, candidate slot, and transitions
+    to 'standby_ready', and transitions to 'verified' upon invocation of --mark-verified
+    with the matching workflow run ID.
     """
-    res = run_deploy(mock_env, "test-repo/app:commit_safe123")
+    for var in ("DEPLOYMENT_ID", "GITHUB_SHA", "EXPECTED_RUN_ID", "JQ_CMD"):
+        monkeypatch.delenv(var, raising=False)
+
+    run_id = "44924745603"
+    res = run_deploy(
+        mock_env,
+        "test-repo/app:commit_safe123",
+        extra_env={"GITHUB_RUN_ID": run_id},
+    )
     assert res.returncode == 0
 
     state_file = mock_env["mock_dir"] / "deployment_state.json"
     assert state_file.exists()
 
     state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert state["schema_version"] == "1.0"
+    assert state["github_run_id"] == run_id
     assert state["deployment_id"] == "commit_safe123"
     assert state["previous_slot"] == "blue"
     assert state["previous_container"] == "devsecops-app-blue"
@@ -1999,13 +2010,21 @@ def test_deployment_state_creation_and_transitions(mock_env):
     assert state["deployment_status"] == "standby_ready"
     assert "timestamp" in state
 
-    # Now verify --mark-verified transitions status to 'verified'
-    res_verify = run_deploy(mock_env, args=["--mark-verified"])
+    # Calling --mark-verified without expected workflow run ID must fail closed
+    res_missing = run_deploy(mock_env, args=["--mark-verified"])
+    assert res_missing.returncode != 0
+    assert "expected workflow run ID" in res_missing.stderr
+
+    # Now verify --mark-verified transitions status to 'verified' with matching run ID
+    res_verify = run_deploy(mock_env, args=["--mark-verified", run_id])
     assert res_verify.returncode == 0
     assert "Deployment state successfully marked as verified." in res_verify.stdout
 
     updated_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert updated_state["github_run_id"] == run_id
+    assert updated_state["deployment_id"] == "commit_safe123"
     assert updated_state["deployment_status"] == "verified"
+    assert updated_state["cutover_performed"] is True
 
 
 # ------------------------------------------------------------------------------
