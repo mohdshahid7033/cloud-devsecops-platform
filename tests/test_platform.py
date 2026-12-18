@@ -149,16 +149,72 @@ def test_platform_deployments_list():
     assert len(data["deployments"]) >= 1
 
 
-def test_platform_deployments_trigger():
-    """Verify triggering deployment via platform API."""
+def test_platform_deployments_trigger(monkeypatch):
+    """Verify triggering deployment via platform API fails closed without creating fake records."""
+    from app import database
+
+    create_calls = []
+    real_create = database.create_deployment
+
+    def spy_create_deployment(*args, **kwargs):
+        create_calls.append((args, kwargs))
+        return real_create(*args, **kwargs)
+
+    monkeypatch.setattr(database, "create_deployment", spy_create_deployment)
+
     client = app.test_client()
+    initial_deployments = list(database.get_deployments(limit=100))
+    initial_store_len = len(database._deployments_store)
+
     payload = {"project_id": "proj-abc-demo", "environment": "Production"}
-    res = client.post("/api/platform/deployments/trigger", json=payload)
-    assert res.status_code == 201
-    data = res.json
-    assert data["status"] == "success"
-    assert "deployment" in data
-    assert data["deployment"]["status"] == "SUCCESS"
+    for req_kwargs in [{"json": payload}, {}]:
+        res = client.post("/api/platform/deployments/trigger", **req_kwargs)
+        assert res.status_code == 403
+        data = res.json
+        assert data["status"] == "unavailable"
+        assert data["authorized"] is False
+        assert data["workflow"] == ".github/workflows/ci.yml"
+        assert data["repository"] == "mohdshahid7033/cloud-devsecops-platform"
+        assert data["required_gate"] == {
+            "event": "workflow_dispatch",
+            "branch": "main",
+            "input": "deploy_to_production=true",
+        }
+        assert "https://github.com/mohdshahid7033/cloud-devsecops-platform/actions/workflows/ci.yml" in data["actions_url"]
+        assert "workflow_dispatch" in data["message"]
+        assert "deploy_to_production=true" in data["message"]
+        assert "deployment" not in data
+
+    assert create_calls == []
+    assert len(database.get_deployments(limit=100)) == len(initial_deployments)
+    assert len(database._deployments_store) == initial_store_len
+
+
+def test_frontend_deployment_trigger_truthfulness():
+    """Verify dashboard HTML buttons and JS handler fail closed instead of faking EC2 deploys."""
+    client = app.test_client()
+
+    html_res = client.get("/")
+    assert html_res.status_code == 200
+    html = html_res.data.decode("utf-8")
+    assert "Deploy Now" not in html
+    assert "Trigger Deployment" not in html
+    assert 'id="btn-topbar-deploy"' in html
+    assert 'id="btn-deployments-trigger"' in html
+    assert 'id="btn-modal-deploy"' in html
+    assert "data-deploy-trigger" in html
+    assert "workflow_dispatch" in html
+    assert "deploy_to_production=true" in html
+
+    js_res = client.get("/static/js/platform.js")
+    assert js_res.status_code == 200
+    js = js_res.data.decode("utf-8")
+    assert "Deployment executed successfully" not in js
+    assert "isDeploymentTriggerInProgress" in js
+    assert "[data-deploy-trigger]" in js
+    assert "if (!res.ok)" in js
+    assert "data.message" in js
+    assert "finally {" in js
 
 
 def test_platform_pipelines_list():

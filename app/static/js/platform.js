@@ -548,22 +548,47 @@ async function loadDeployments() {
   }
 }
 
-async function triggerDeployment() {
-  showToast('Initiating automated deployment workflow...');
+let isDeploymentTriggerInProgress = false;
+
+async function triggerDeployment(triggerBtn = null) {
+  if (isDeploymentTriggerInProgress) return;
+  isDeploymentTriggerInProgress = true;
+
+  const triggerButtons = Array.from(document.querySelectorAll('[data-deploy-trigger]'));
+  if (triggerBtn && !triggerButtons.includes(triggerBtn)) {
+    triggerButtons.push(triggerBtn);
+  }
+  triggerButtons.forEach(btn => { btn.disabled = true; });
+  showToast('Checking production deployment authorization...');
+
   try {
     const res = await fetch('/api/platform/deployments/trigger', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ project_id: 'proj-abc-demo', environment: 'Production' })
     });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Deployment failed');
 
-    showToast('Deployment executed successfully (Target: EC2 via SSM)', 'success');
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = {};
+    }
+
+    if (!res.ok) {
+      const msg = data.message || data.error || `Deployment unavailable (HTTP ${res.status}): Manual GitHub Actions workflow_dispatch required.`;
+      showToast(msg, 'error');
+      return;
+    }
+
+    showToast(data.message || 'Deployment workflow request accepted.', 'success');
     loadDeployments();
     loadOverview();
   } catch (err) {
     showToast('Deployment trigger error: ' + err.message, 'error');
+  } finally {
+    isDeploymentTriggerInProgress = false;
+    triggerButtons.forEach(btn => { btn.disabled = false; });
   }
 }
 

@@ -21,7 +21,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("devsecops-app")
 
 app = Flask(__name__)
-metrics = PrometheusMetrics(app)
+metrics = PrometheusMetrics(app, group_by="endpoint")
 
 # Record application start time for uptime telemetry
 START_TIME = time.time()

@@ -328,34 +328,31 @@ def list_deployments():
 @platform_bp.route("/deployments/trigger", methods=["POST"])
 def trigger_deployment():
     """
-    Trigger application deployment workflow.
-    Dispatches deployment record to database and simulates target EC2 SSM invocation.
+    Fail-closed endpoint for deployment trigger attempts from the dashboard.
+    Production deployments require manual GitHub Actions workflow_dispatch authorization
+    (deploy_to_production=true) on branch main and are not executed directly here.
     """
-    data = request.get_json(silent=True) or request.form.to_dict() or {}
-    project_id = data.get("project_id", "proj-abc-demo")
-    environment = data.get("environment", "Production")
-
-    git_meta = platform_service.get_git_metadata()
-
-    dep_res = database.create_deployment(
-        project_id=project_id,
-        commit_hash=git_meta.get("commit_hash", "bf6b812"),
-        commit_message=git_meta.get("commit_message", "Manual platform deployment trigger"),
-        branch=git_meta.get("branch", "main"),
-        environment=environment,
-        status="SUCCESS",
-        duration_seconds=12,
-        deployed_by="Platform User via Unified Console",
-        target_instance="i-0fb9dcbeb35b4fdbe",
-        ecr_image="850252650249.dkr.ecr.ap-south-1.amazonaws.com/devsecops-platform:latest",
-        logs="Deployment dispatched. Pre-flight tests passed. Target SSM command prepared. Application healthy."
-    )
-
+    repo = "mohdshahid7033/cloud-devsecops-platform"
+    workflow_path = ".github/workflows/ci.yml"
+    actions_url = f"https://github.com/{repo}/actions/workflows/ci.yml"
+    logger.info("Direct deployment trigger blocked: manual GitHub Actions authorization required.")
     return jsonify({
-        "status": "success",
-        "message": "Deployment completed successfully.",
-        "deployment": dep_res.get("deployment")
-    }), 201
+        "status": "unavailable",
+        "authorized": False,
+        "message": (
+            "Direct production deployment is disabled from the unauthenticated dashboard runtime. "
+            "Authorize deployments manually via GitHub Actions workflow_dispatch "
+            "(deploy_to_production=true) on branch main."
+        ),
+        "workflow": workflow_path,
+        "repository": repo,
+        "required_gate": {
+            "event": "workflow_dispatch",
+            "branch": "main",
+            "input": "deploy_to_production=true"
+        },
+        "actions_url": actions_url
+    }), 403
 
 
 # ==============================================================================

@@ -164,8 +164,8 @@
           <button class="btn-platform btn-platform-outline btn-platform-sm" id="btn-manual-refresh">
             Refresh
           </button>
-          <button class="btn-platform btn-platform-primary btn-platform-sm" onclick="triggerDeployment()">
-            Deploy Now
+          <button type="button" id="btn-topbar-deploy" class="btn-platform btn-platform-primary btn-platform-sm" data-deploy-trigger onclick="triggerDeployment(this)" title="Production deployments are manually authorized via GitHub Actions workflow_dispatch (deploy_to_production=true) on main">
+            Deploy via GitHub
           </button>
         </div>
       </header>
@@ -541,10 +541,11 @@
           <div class="view-header">
             <div class="view-header-title">
               <h2>Deployment Management &amp; Rollback</h2>
-              <p>History of container releases to AWS EC2 via Systems Manager (SSM) and rollback options.</p>
+              <p>History of container releases to AWS EC2 via Systems Manager (SSM) and rollback options. Production deployments require manual authorization through GitHub Actions (<code>workflow_dispatch</code> with <code>deploy_to_production=true</code> on <code>main</code>).</p>
             </div>
-            <div class="view-header-actions">
-              <button class="btn-platform btn-platform-primary" onclick="triggerDeployment()">Trigger Deployment</button>
+            <div class="view-header-actions" style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+              <a href="https://github.com/mohdshahid7033/cloud-devsecops-platform/actions/workflows/ci.yml" target="_blank" rel="noopener noreferrer" class="btn-platform btn-platform-outline">GitHub Actions &#8599;</a>
+              <button type="button" id="btn-deployments-trigger" class="btn-platform btn-platform-primary" data-deploy-trigger onclick="triggerDeployment(this)" title="Production deployments are manually authorized via GitHub Actions workflow_dispatch (deploy_to_production=true) on main">Deploy via GitHub Actions</button>
             </div>
           </div>
 
@@ -1200,12 +1201,18 @@
             <span class="meta-label">Latest Commit</span>
             <div class="meta-value-mono" id="proj-modal-commit"></div>
           </div>
+          <div style="grid-column: span 2;">
+            <span class="meta-label">Deployment Authorization</span>
+            <div style="margin-top: 4px; font-size: 12px; color: var(--text-secondary);">
+              Production deployments are manually authorized through GitHub Actions (<code>workflow_dispatch</code> with <code>deploy_to_production=true</code> on <code>main</code>) and cannot be triggered directly from this dashboard.
+            </div>
+          </div>
         </div>
       </div>
       <div class="modal-footer">
         <button class="btn-platform btn-platform-outline" onclick="closeModal('modal-project-details'); switchView('pipelines');">View Pipeline</button>
         <button class="btn-platform btn-platform-outline" onclick="closeModal('modal-project-details'); switchView('security');">View Security</button>
-        <button class="btn-platform btn-platform-primary" onclick="closeModal('modal-project-details'); triggerDeployment();">Deploy</button>
+        <button type="button" id="btn-modal-deploy" class="btn-platform btn-platform-primary" data-deploy-trigger onclick="closeModal('modal-project-details'); triggerDeployment(this);" title="Production deployments are manually authorized via GitHub Actions workflow_dispatch (deploy_to_production=true) on main">Deploy via GitHub</button>
       </div>
     </div>
   </div>
