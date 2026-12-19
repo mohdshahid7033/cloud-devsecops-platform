@@ -20,23 +20,104 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import tempfile
 import uuid
 from pathlib import Path
 import pytest
 
 SCRIPT_PATH = "scripts/deploy_blue_green.sh"
 GIT_BASH = r"C:\Program Files\Git\bin\bash.exe"
-BASH_BIN = GIT_BASH if os.path.exists(GIT_BASH) else "bash"
+BASH_BIN = GIT_BASH if os.path.exists(GIT_BASH) else (shutil.which("bash") or "bash")
+
+INHERITED_CI_VARS = (
+    "GITHUB_RUN_ID",
+    "GITHUB_SHA",
+    "DEPLOYMENT_ID",
+    "EXPECTED_RUN_ID",
+    "IMAGE_DIGEST",
+    "JQ_CMD",
+    "DEPLOY_IMAGE",
+    "CANDIDATE_CONTAINER",
+    "ACTIVE_CONTAINER",
+    "CANDIDATE_SLOT",
+    "ACTIVE_SLOT",
+    "STATE_STATUS",
+    "STATE_CUTOVER",
+    "HOST_UPSTREAM_FILE",
+    "BASH_ENV",
+)
 
 
-@pytest.fixture
-def mock_env():
+def _select_mock_dir(tmp_path, platform_name=None):
     """
-    Creates an isolated mock environment in C:/Users/Public (no spaces in path)
-    with shell-native mock_docker and mock_curl.
+    Choose a space-free temporary directory for mock_env.
+    Uses pytest's tmp_path when space-free (standard on Linux/CI); falls back to
+    C:/Users/Public only on Windows when tmp_path contains spaces, and /tmp on POSIX.
     """
+    plat = platform_name or os.name
+    if " " not in tmp_path.as_posix():
+        return tmp_path / "mock_deploy"
     mock_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
-    mock_dir = Path("C:/Users/Public") / f"mock_deploy_{mock_id}"
+    if plat == "nt":
+        return Path("C:/Users/Public") / f"mock_deploy_{mock_id}"
+    sys_temp = tempfile.gettempdir()
+    base_dir = Path(sys_temp) if (plat != "nt" and sys_temp.startswith("/") and " " not in sys_temp) else Path("/tmp")
+    return base_dir / f"mock_deploy_{mock_id}"
+
+
+def _bash_has_flock():
+    """Return True if the active Bash environment provides flock."""
+    try:
+        probe = subprocess.run([BASH_BIN, "-c", "command -v flock >/dev/null 2>&1"], capture_output=True, timeout=5)
+        return probe.returncode == 0
+    except Exception:
+        return False
+
+
+def _terminate_lock_holder(proc):
+    """Stop a background lock-holder subprocess reliably, preserving timeout/kill safeguards and closing pipes."""
+    try:
+        if proc.stdin and not proc.stdin.closed:
+            proc.stdin.close()
+    except OSError:
+        pass
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+    finally:
+        for pipe in (proc.stdout, proc.stderr, proc.stdin):
+            if pipe is not None and not pipe.closed:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
+def _write_no_flock_bash_env(target_dir):
+    """Create a BASH_ENV hook that hides flock so deploy_blue_green.sh exercises its mkdir+PID fallback."""
+    shim = Path(target_dir) / "no_flock_env.sh"
+    shim.write_text(
+        'command() {\n'
+        '    if [ "${1:-}" = "-v" ] && [ "${2:-}" = "flock" ]; then\n'
+        '        return 1\n'
+        '    fi\n'
+        '    builtin command "$@"\n'
+        '}\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.chmod(shim, 0o644)
+    return shim
+
+
+def _create_mock_env(mock_dir):
+    """Generator helper that sets up mock_dir and guarantees cleanup on exit."""
     mock_dir.mkdir(parents=True, exist_ok=True)
     state_dir = mock_dir.as_posix()
 
@@ -194,7 +275,9 @@ fi
 
 exit 0
 """
-    (mock_dir / "docker.sh").write_text(docker_script, encoding="utf-8", newline="\n")
+    docker_sh = mock_dir / "docker.sh"
+    docker_sh.write_text(docker_script, encoding="utf-8", newline="\n")
+    os.chmod(docker_sh, 0o755)
 
     # Mock Curl script
     curl_script = f"""#!/usr/bin/env bash
@@ -206,29 +289,43 @@ else
 fi
 exit 0
 """
-    (mock_dir / "curl.sh").write_text(curl_script, encoding="utf-8", newline="\n")
+    curl_sh = mock_dir / "curl.sh"
+    curl_sh.write_text(curl_script, encoding="utf-8", newline="\n")
+    os.chmod(curl_sh, 0o755)
 
-    yield {
-        "mock_dir": mock_dir,
-        "state_dir": state_dir,
-        "docker_bin": f"bash {(mock_dir / 'docker.sh').as_posix()}",
-        "curl_bin": f"bash {(mock_dir / 'curl.sh').as_posix()}",
-    }
+    try:
+        yield {
+            "mock_dir": mock_dir,
+            "state_dir": state_dir,
+            "docker_bin": f"bash {docker_sh.as_posix()}",
+            "curl_bin": f"bash {curl_sh.as_posix()}",
+        }
+    finally:
+        shutil.rmtree(mock_dir, ignore_errors=True)
 
-    shutil.rmtree(mock_dir, ignore_errors=True)
+
+@pytest.fixture
+def mock_env(tmp_path):
+    """
+    Creates an isolated, space-free mock environment with shell-native mock_docker and mock_curl.
+    """
+    mock_dir = _select_mock_dir(tmp_path)
+    yield from _create_mock_env(mock_dir)
 
 
 DEFAULT_MOCK_DIGEST = "ba018c08cfb1eab89293eee28d92b24b90e801d7994a8df33798cfd5a7fa7cec"
 
 
 def run_deploy(mock_env, deploy_image=None, extra_env=None, args=None, allow_raw_image=False):
-    """Executes deploy_blue_green.sh with mocked dependencies and captures output."""
+    """Executes deploy_blue_green.sh with mocked dependencies and isolated CI env vars."""
     if deploy_image is None:
         deploy_image = f"test-repo/app:latest@sha256:{DEFAULT_MOCK_DIGEST}"
     elif not allow_raw_image and "@sha256:" not in deploy_image:
         deploy_image = f"{deploy_image}@sha256:{DEFAULT_MOCK_DIGEST}"
 
     env = os.environ.copy()
+    for var in INHERITED_CI_VARS:
+        env.pop(var, None)
     env["DOCKER_CMD"] = mock_env["docker_bin"]
     env["CURL_CMD"] = mock_env["curl_bin"]
     env["DB_PASSWORD"] = "TestMockDbPassword123!"
@@ -434,23 +531,58 @@ def test_production_containers_never_stopped_or_removed(mock_env):
 # ------------------------------------------------------------------------------
 # SCENARIO 13: Concurrent Deployment Lock Prevents Race Conditions
 # ------------------------------------------------------------------------------
-def test_concurrent_deployment_aborts_when_lock_held(mock_env):
-    lock_path = Path(mock_env["mock_dir"] / "deploy.lock")
+def _run_mkdir_pid_contention_case(mock_env, lock_path, extra_env=None):
+    """Hold an active mkdir+PID lock via a long-lived Bash reader and assert concurrent deploy aborts."""
     lock_dir = Path(str(lock_path) + ".d")
     lock_dir.mkdir(parents=True, exist_ok=True)
-
-    # Spawn an active background process to simulate another deployment in-flight
-    proc = subprocess.Popen([BASH_BIN, "-c", "echo $$; sleep 10"], stdout=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(
+        [BASH_BIN, "-c", "echo $$ && { read -r _ || true; }"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
     try:
         active_pid = proc.stdout.readline().strip()
+        assert active_pid.isdigit(), f"Failed to obtain active PID from lock holder: stderr={proc.stderr.read()}"
         (lock_dir / "pid").write_text(active_pid, encoding="utf-8")
 
-        res = run_deploy(mock_env, "test-repo/app:concurrent-attempt")
+        res = run_deploy(mock_env, "test-repo/app:concurrent-attempt", extra_env=extra_env)
         assert res.returncode == 1
         assert "Concurrent deployment detected" in res.stderr
     finally:
-        proc.terminate()
-        proc.wait()
+        _terminate_lock_holder(proc)
+        shutil.rmtree(lock_dir, ignore_errors=True)
+
+
+def test_concurrent_deployment_aborts_when_lock_held(mock_env):
+    lock_path = Path(mock_env["mock_dir"] / "deploy.lock")
+    if _bash_has_flock():
+        # Hold an actual flock exclusive lock on DEPLOY_LOCK_PATH without spawning child sleep processes.
+        proc = subprocess.Popen(
+            [
+                BASH_BIN,
+                "-c",
+                'exec 200>"$1" && flock -x 200 && echo LOCKED && { read -r _ || true; }',
+                "sh",
+                lock_path.as_posix(),
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready = proc.stdout.readline().strip()
+            assert ready == "LOCKED", f"Failed to acquire flock in lock holder process: stderr={proc.stderr.read()}"
+
+            res = run_deploy(mock_env, "test-repo/app:concurrent-attempt")
+            assert res.returncode == 1
+            assert "Concurrent deployment detected" in res.stderr
+        finally:
+            _terminate_lock_holder(proc)
+    else:
+        _run_mkdir_pid_contention_case(mock_env, lock_path)
 
 
 # ------------------------------------------------------------------------------
@@ -458,14 +590,51 @@ def test_concurrent_deployment_aborts_when_lock_held(mock_env):
 # ------------------------------------------------------------------------------
 def test_stale_lock_is_reclaimed_safely(mock_env):
     lock_path = Path(mock_env["mock_dir"] / "deploy.lock")
+    if _bash_has_flock():
+        # Create and release an flock file from a finished process so stale file on disk does not block
+        prev_holder = subprocess.run(
+            [BASH_BIN, "-c", 'exec 200>"$1" && flock -x 200', "sh", lock_path.as_posix()],
+            capture_output=True,
+            text=True,
+        )
+        assert prev_holder.returncode == 0
+    else:
+        lock_dir = Path(str(lock_path) + ".d")
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        # 999999 is inactive on Windows/POSIX
+        (lock_dir / "pid").write_text("999999", encoding="utf-8")
+
+    res = run_deploy(mock_env, "test-repo/app:stale-recovery")
+    assert res.returncode == 0
+    assert "Active slot is now:" in res.stdout
+
+
+# ------------------------------------------------------------------------------
+# SCENARIO 14b: Explicit mkdir + PID Lock Fallback Coverage (even with flock installed)
+# ------------------------------------------------------------------------------
+def test_mkdir_pid_lock_fallback_contention_and_stale_reclaim_when_flock_absent(mock_env):
+    """
+    Explicitly hides flock via BASH_ENV so both Linux CI (where flock exists) and Windows
+    exercise the mkdir+PID lock contention abort and inactive-PID stale lock reclamation paths.
+    """
+    lock_path = Path(mock_env["mock_dir"] / "deploy.lock")
+    no_flock_env = _write_no_flock_bash_env(mock_env["mock_dir"])
+    fallback_extra_env = {"BASH_ENV": no_flock_env.as_posix()}
+
+    # 1. Active PID holding mkdir+PID lock must abort concurrent deployment
+    _run_mkdir_pid_contention_case(mock_env, lock_path, extra_env=fallback_extra_env)
+
+    # 2. Stale inactive PID directory must be reclaimed safely and cleaned up on exit
     lock_dir = Path(str(lock_path) + ".d")
     lock_dir.mkdir(parents=True, exist_ok=True)
     # 999999 is inactive on Windows/POSIX
     (lock_dir / "pid").write_text("999999", encoding="utf-8")
 
-    res = run_deploy(mock_env, "test-repo/app:stale-recovery")
-    assert res.returncode == 0
+    res = run_deploy(mock_env, "test-repo/app:stale-mkdir-recovery", extra_env=fallback_extra_env)
+    assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+    assert "Detected stale deployment lock from inactive PID (999999). Reclaiming lock..." in res.stderr
     assert "Active slot is now:" in res.stdout
+    assert not lock_dir.exists()
 
 
 # ------------------------------------------------------------------------------
@@ -1075,7 +1244,9 @@ fi
 
 exit 0
 """
-        (bin_dir / "docker").write_text(mock_docker, encoding="utf-8", newline="\n")
+        docker_exe = bin_dir / "docker"
+        docker_exe.write_text(mock_docker, encoding="utf-8", newline="\n")
+        os.chmod(docker_exe, 0o755)
 
         extracted_prod_script = extract_ci_discovery_script()
         runner = f"""#!/usr/bin/env bash
@@ -1087,8 +1258,11 @@ echo "DISCOVERED_SOURCE=$DISCOVERY_SOURCE"
 """
         runner_path = Path(test_dir) / "run_discovery.sh"
         runner_path.write_text(runner, encoding="utf-8", newline="\n")
+        os.chmod(runner_path, 0o755)
 
         env = os.environ.copy()
+        for var in INHERITED_CI_VARS:
+            env.pop(var, None)
         env["PATH"] = f"{bin_dir.as_posix()}:{env.get('PATH', '')}"
         if host_upstream:
             env["HOST_UPSTREAM_FILE"] = Path(host_upstream).as_posix()
@@ -1227,6 +1401,7 @@ exit 0
 """
     docker_bin = bin_dir / "docker.sh"
     docker_bin.write_text(mock_docker_script, encoding="utf-8", newline="\n")
+    os.chmod(docker_bin, 0o755)
 
     for k, v in setup_flags.items():
         if v is True:
@@ -1800,6 +1975,7 @@ exit 0
 """
     docker_bin = bin_dir / "docker.sh"
     docker_bin.write_text(mock_docker_script, encoding="utf-8", newline="\n")
+    os.chmod(docker_bin, 0o755)
 
     for k, v in setup_flags.items():
         if v is True:
@@ -2466,7 +2642,11 @@ def test_deployment_id_extraction_matrix(mock_env):
     # Helper to test Bash extraction logic directly from deploy_blue_green.sh
     def extract_dep_id(image_str, extra_env=None):
         cmd = [BASH_BIN, "scripts/deploy_blue_green.sh", "--extract-deployment-id", image_str]
-        full_env = {**os.environ, **(extra_env or {})}
+        full_env = os.environ.copy()
+        for var in INHERITED_CI_VARS:
+            full_env.pop(var, None)
+        if extra_env:
+            full_env.update(extra_env)
         r = subprocess.run(cmd, capture_output=True, text=True, env=full_env)
         assert r.returncode == 0, f"Bash failed with code {r.returncode}: {r.stderr}"
         return r.stdout.strip()
@@ -2914,3 +3094,193 @@ def test_ci_discovery_host_mount_provenance_unverified_and_tier3_fails_aborts(tm
     assert "Skipping unverified host file." in stdout
     assert "'nginx -T' failed with exit status 1:" in stdout
     assert "CRITICAL: Nginx is running but all configuration discovery sources were missing or empty. Aborting." in stderr
+
+
+# ------------------------------------------------------------------------------
+# SCENARIO 74: Linux-safe temp path selection, cleanup, and CI env isolation
+# ------------------------------------------------------------------------------
+def test_linux_temp_path_selection_cleanup_and_ci_env_isolation(mock_env, tmp_path, monkeypatch):
+    """
+    Verifies cross-platform mock directory rules, cleanup, and inherited CI env isolation:
+    1. Covers _select_mock_dir across both POSIX and Windows parameter combinations.
+    2. _create_mock_env cleans up temporary directory reliably on normal exit and exception.
+    3. Inherited GITHUB_SHA / GITHUB_RUN_ID / DEPLOYMENT_ID do not leak into run_deploy().
+    """
+    posix_clean = Path("/tmp/pytest-of-runner/pytest-0/test_case")
+    selected_posix = _select_mock_dir(posix_clean, platform_name="posix")
+    assert selected_posix == posix_clean / "mock_deploy"
+    assert "C:" not in selected_posix.as_posix()
+
+    posix_spaced = Path("/tmp/dir with space/test_case")
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: "/var/tmp/ci_runner")
+    selected_posix_custom = _select_mock_dir(posix_spaced, platform_name="posix")
+    assert selected_posix_custom.as_posix().startswith("/var/tmp/ci_runner/mock_deploy_")
+    assert "C:" not in selected_posix_custom.as_posix()
+    assert " " not in selected_posix_custom.as_posix()
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: "/tmp/temp with space")
+    selected_posix_spaced_temp = _select_mock_dir(posix_spaced, platform_name="posix")
+    assert selected_posix_spaced_temp.as_posix().startswith("/tmp/mock_deploy_")
+
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: "C:/Temp")
+    selected_posix_win_temp = _select_mock_dir(posix_spaced, platform_name="posix")
+    assert selected_posix_win_temp.as_posix().startswith("/tmp/mock_deploy_")
+    assert "C:" not in selected_posix_win_temp.as_posix()
+
+    win_clean = Path("C:/runner/work/temp/test_case")
+    assert _select_mock_dir(win_clean, platform_name="nt") == win_clean / "mock_deploy"
+    win_spaced = Path("C:/Users/Test User/AppData/Local/Temp/test_case")
+    selected_win_spaced = _select_mock_dir(win_spaced, platform_name="nt")
+    assert selected_win_spaced.as_posix().startswith("C:/Users/Public/mock_deploy_")
+
+    cleanup_target = tmp_path / "cleanup_check"
+    gen = _create_mock_env(cleanup_target)
+    created = next(gen)
+    assert created["mock_dir"].exists()
+    assert (created["mock_dir"] / "docker.sh").exists()
+    with pytest.raises(StopIteration):
+        next(gen)
+    assert not cleanup_target.exists()
+
+    err_target = tmp_path / "cleanup_on_error"
+    gen_err = _create_mock_env(err_target)
+    created_err = next(gen_err)
+    assert created_err["mock_dir"].exists()
+    assert (created_err["mock_dir"] / "curl.sh").exists()
+    with pytest.raises(RuntimeError, match="boom"):
+        gen_err.throw(RuntimeError("boom"))
+    assert not err_target.exists()
+
+    monkeypatch.setenv("GITHUB_SHA", "deadbeef" * 5)
+    monkeypatch.setenv("GITHUB_RUN_ID", "999888777")
+    monkeypatch.setenv("DEPLOYMENT_ID", "leaked-runner-deployment-id")
+
+    res = run_deploy(mock_env, "test-repo/app:isolated_tag")
+    assert res.returncode == 0
+    state = json.loads((mock_env["mock_dir"] / "deployment_state.json").read_text(encoding="utf-8"))
+    assert state["deployment_id"] == "isolated_tag"
+    assert state["github_run_id"] == ""
+    assert state["commit_sha"] == ""
+
+
+# ------------------------------------------------------------------------------
+# SCENARIO 75: Exercise jq code paths across probes, verification, and rollback
+# ------------------------------------------------------------------------------
+def test_jq_code_paths_exercised_across_health_cutover_mark_verified_and_rollback(mock_env):
+    """
+    Exercises all JQ_CMD query branches in scripts/deploy_blue_green.sh:
+    - Candidate bridge-network health probe (.status, .database.connected, .database.mode)
+    - Post-switch public health probe
+    - mark_verified state parsing (including null cutover_performed fail-closed check)
+    - execute_standalone_rollback state parsing
+    Uses a mock jq executable unconditionally (even on Windows where real jq is absent)
+    to verify jq control flow, and also runs against real jq when available (Linux CI).
+    """
+    py_exe = Path(sys.executable).as_posix()
+    jq_log = mock_env["mock_dir"] / "jq_invocations.log"
+    mock_jq = mock_env["mock_dir"] / "mock_jq.sh"
+    mock_jq.write_text(
+        f'#!/usr/bin/env bash\n'
+        f'exec "{py_exe}" -c \'\n'
+        f'import json, pathlib, sys\n'
+        f'args = sys.argv[1:]\n'
+        f'with pathlib.Path(r"{jq_log.as_posix()}").open("a", encoding="utf-8") as log_f:\n'
+        f'    log_f.write(" ".join(args) + "\\n")\n'
+        f'raw_mode = False\n'
+        f'pos = []\n'
+        f'for a in args:\n'
+        f'    if a == "-r": raw_mode = True\n'
+        f'    elif not a.startswith("-"):\n'
+        f'        pos.append(a)\n'
+        f'expr = pos[0]\n'
+        f'data = json.loads(pathlib.Path(pos[1]).read_text(encoding="utf-8")) if len(pos) > 1 else json.load(sys.stdin)\n'
+        f'if expr == "if has(\\"cutover_performed\\") then (.cutover_performed | tostring) else \\"\\" end":\n'
+        f'    if "cutover_performed" not in data:\n'
+        f'        val = ""\n'
+        f'    elif data["cutover_performed"] is None:\n'
+        f'        val = "null"\n'
+        f'    elif isinstance(data["cutover_performed"], bool):\n'
+        f'        val = str(data["cutover_performed"]).lower()\n'
+        f'    elif isinstance(data["cutover_performed"], str):\n'
+        f'        val = data["cutover_performed"]\n'
+        f'    else:\n'
+        f'        val = json.dumps(data["cutover_performed"])\n'
+        f'    print(val)\n'
+        f'    sys.exit(0)\n'
+        f'path_part = expr.split("//")[0].strip().lstrip(".")\n'
+        f'cur = data\n'
+        f'for key in path_part.split("."):\n'
+        f'    cur = cur.get(key) if isinstance(cur, dict) else None\n'
+        f'if "// empty" in expr and (cur is None or cur is False):\n'
+        f'    sys.exit(0)\n'
+        f'if isinstance(cur, bool):\n'
+        f'    print(str(cur).lower())\n'
+        f'elif cur is not None:\n'
+        f'    print(cur if raw_mode else json.dumps(cur))\n'
+        f'\' "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    os.chmod(mock_jq, 0o755)
+
+    jq_bins_to_test = [("mock_jq", mock_jq.as_posix())]
+    real_jq = shutil.which("jq")
+    if real_jq:
+        jq_bins_to_test.append(("real_jq", real_jq))
+
+    null_cutover_file = mock_env["mock_dir"] / "null_cutover_probe.json"
+    null_cutover_file.write_text(json.dumps({"cutover_performed": None}), encoding="utf-8", newline="\n")
+
+    for label, jq_cmd in jq_bins_to_test:
+        # Reset upstream to blue between runs
+        (mock_env["mock_dir"] / "upstream.conf").write_text(
+            "upstream app_backend {\n    server devsecops-app-blue:5000;\n}\n",
+            encoding="utf-8", newline="\n"
+        )
+        state_file = mock_env["mock_dir"] / "deployment_state.json"
+        if state_file.exists():
+            state_file.unlink()
+        if jq_log.exists():
+            jq_log.unlink()
+
+        # Verify JSON null produces literal "null" (matching real jq) rather than Python "None"
+        null_cmd = (
+            [BASH_BIN, jq_cmd] if label == "mock_jq" else [jq_cmd]
+        ) + ["-r", 'if has("cutover_performed") then (.cutover_performed | tostring) else "" end', null_cutover_file.as_posix()]
+        null_probe = subprocess.run(null_cmd, capture_output=True, text=True)
+        assert null_probe.returncode == 0, f"[{label}] null probe stderr={null_probe.stderr}"
+        assert null_probe.stdout.strip() == "null", f"[{label}] expected 'null', got {null_probe.stdout!r}"
+
+        # 1. Verify jq health probe rejects disconnected MySQL (connected: false -> empty)
+        (mock_env["mock_dir"] / "probe_health.json").write_text(
+            json.dumps({"status": "healthy", "database": {"connected": False, "mode": "disconnected"}}),
+            encoding="utf-8", newline="\n"
+        )
+        res_bad_db = run_deploy(mock_env, f"test-repo/app:{label}_baddb", extra_env={"JQ_CMD": jq_cmd, "GITHUB_RUN_ID": "50289463754"})
+        assert res_bad_db.returncode == 1, f"[{label}] expected failure for connected=false"
+
+        # 2. Restore healthy candidate & verify full deploy -> mark-verified -> rollback via JQ_CMD
+        (mock_env["mock_dir"] / "probe_health.json").write_text(
+            json.dumps({"status": "healthy", "environment": "production-green", "database": {"connected": True, "mode": "live_mysql", "latency_ms": 2.0}}),
+            encoding="utf-8", newline="\n"
+        )
+        res_ok = run_deploy(mock_env, f"test-repo/app:{label}_ok", extra_env={"JQ_CMD": jq_cmd, "GITHUB_RUN_ID": "50289463754"})
+        assert res_ok.returncode == 0, f"[{label}] stdout={res_ok.stdout}\nstderr={res_ok.stderr}"
+        assert json.loads(state_file.read_text(encoding="utf-8"))["deployment_status"] == "standby_ready"
+
+        res_mv = run_deploy(mock_env, args=["--mark-verified", "50289463754"], extra_env={"JQ_CMD": jq_cmd})
+        assert res_mv.returncode == 0, f"[{label}] mark-verified stderr={res_mv.stderr}"
+        assert json.loads(state_file.read_text(encoding="utf-8"))["deployment_status"] == "verified"
+
+        res_rb = run_deploy(mock_env, args=["--rollback"], extra_env={"JQ_CMD": jq_cmd})
+        assert res_rb.returncode == 0, f"[{label}] rollback stderr={res_rb.stderr}"
+        rb_state = json.loads(state_file.read_text(encoding="utf-8"))
+        assert rb_state["deployment_status"] == "rolled_back"
+        assert rb_state["cutover_performed"] is False
+
+        if label == "mock_jq":
+            logged = jq_log.read_text(encoding="utf-8")
+            assert ".database.connected // empty" in logged
+            assert ".schema_version // empty" in logged
+            assert 'if has("cutover_performed")' in logged
+            assert ".candidate_container // empty" in logged

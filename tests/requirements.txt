@@ -1,0 +1,6 @@
+# Test-only dependencies, intended to be installed alongside app/requirements.txt:
+#   python -m pip install -r app/requirements.txt -r tests/requirements.txt
+# Kept separate so docker/Dockerfile only installs runtime dependencies in production images.
+pytest>=8.0.0,<10.0
+PyYAML>=6.0.2,<7.0
+
